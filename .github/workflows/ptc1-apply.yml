@@ -1,13 +1,14 @@
-# Retries Apply on the Oracle stack "ptc1-2core-6gb" (Mumbai) every 10 minutes
+# Retries Apply on the Oracle stack "ptc1-2core-6gb" (Mumbai) every 15 minutes
 # until one Apply succeeds, then switches itself off.
 # Each run keeps trying for about 5.5 hours, then starts the next run itself,
-# so the tries don't depend on GitHub's timer. The hourly timer is only a backup.
+# so the tries don't depend on GitHub's timer. The two-hourly timer is only a backup.
+# If Oracle answers "too many requests", the run waits and tries again instead of stopping.
 # Needs two repository secrets: OCI_FINGERPRINT and OCI_PRIVATE_KEY.
 name: ptc1 apply
 
 on:
   schedule:
-    - cron: "17 * * * *"
+    - cron: "17 */2 * * *"
   workflow_dispatch:
 
 permissions:
@@ -24,7 +25,7 @@ env:
   OCI_REGION: ap-mumbai-1
   STACK: ocid1.ormstack.oc1.ap-mumbai-1.amaaaaaatfrapdyablqvbsk2t3pvw7hqwj4p73obwijqei4quqh4vqa7xrda
   OCI_CLI_SUPPRESS_FILE_PERMISSIONS_WARNING: "True"
-  TRY_EVERY_SECONDS: "600"
+  TRY_EVERY_SECONDS: "900"
   RUN_FOR_SECONDS: "19800"   # 5.5 hours, under GitHub's 6-hour job limit
 
 jobs:
@@ -60,7 +61,7 @@ jobs:
           CFG
           chmod 600 ~/.oci/config
 
-      - name: Try Apply every 10 minutes
+      - name: Try Apply every 15 minutes
         id: tries
         if: steps.cfg.outputs.ready == 'true'
         run: |
@@ -70,17 +71,30 @@ jobs:
           while :; do
             START=$(date +%s)
             DONE=$(oci resource-manager job list --stack-id "$STACK" --all \
-              --query "length(data[?operation=='APPLY' && \"lifecycle-state\"=='SUCCEEDED'])" --raw-output)
-            case "$DONE" in (''|*[!0-9]*) echo "::error::Could not read the stack's jobs"; exit 1;; esac
-            if [ "$DONE" != "0" ]; then
+              --query "length(data[?operation=='APPLY' && \"lifecycle-state\"=='SUCCEEDED'])" --raw-output 2>/tmp/err.txt)
+            if grep -qiE 'TooManyRequests|"status": 429' /tmp/err.txt; then
+              echo "$(date -u +%H:%M) UTC: Oracle asked to slow down (too many requests); waiting for the next slot."
+              DONE=skip
+            fi
+            case "$DONE" in (skip) ;; (''|*[!0-9]*) cat /tmp/err.txt; echo "::error::Could not read the stack's jobs"; exit 1;; esac
+            if [ "$DONE" != "0" ] && [ "$DONE" != "skip" ]; then
               echo "An Apply has already succeeded."
               echo "result=succeeded" >> "$GITHUB_OUTPUT"; exit 0
             fi
+            if [ "$DONE" = "skip" ]; then STATE=THROTTLED; else
             TRY=$((TRY+1))
             OUT=$(oci resource-manager job create-apply-job --stack-id "$STACK" \
               --execution-plan-strategy AUTO_APPROVED \
               --wait-for-state SUCCEEDED --wait-for-state FAILED --wait-for-state CANCELED \
-              --max-wait-seconds 1500)
+              --max-wait-seconds 1500 2>/tmp/err.txt)
+            if [ -z "$OUT" ] && grep -qiE 'TooManyRequests|"status": 429' /tmp/err.txt; then
+              echo "$(date -u +%H:%M) UTC try $TRY: Oracle asked to slow down (too many requests); waiting for the next slot."
+              STATE=THROTTLED
+            elif [ -z "$OUT" ]; then
+              tail -n 20 /tmp/err.txt
+              echo "::error::Oracle refused the Apply for a reason other than capacity"
+              exit 1
+            else
             STATE=$(echo "$OUT" | python3 -c 'import sys,json;print(json.load(sys.stdin)["data"]["lifecycle-state"])')
             JOB=$(echo "$OUT" | python3 -c 'import sys,json;print(json.load(sys.stdin)["data"]["id"])')
             echo "$(date -u +%H:%M) UTC try $TRY: job $JOB finished as $STATE"
@@ -94,6 +108,8 @@ jobs:
               exit 1
             fi
             echo "Out of capacity."
+            fi
+            fi
             NEXT=$(( START + TRY_EVERY_SECONDS ))
             if [ "$NEXT" -ge "$END" ]; then
               echo "result=continue" >> "$GITHUB_OUTPUT"; exit 0
