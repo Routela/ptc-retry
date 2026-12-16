@@ -1,16 +1,17 @@
 # Retries Apply on the Oracle stack "ptc1-2core-6gb" (Mumbai) every 10 minutes
 # until one Apply succeeds, then switches itself off.
-# Put this file in your repo at: .github/workflows/ptc1-apply.yml
+# Each run keeps trying for about 5.5 hours, then starts the next run itself,
+# so the tries don't depend on GitHub's timer. The hourly timer is only a backup.
 # Needs two repository secrets: OCI_FINGERPRINT and OCI_PRIVATE_KEY.
 name: ptc1 apply
 
 on:
   schedule:
-    - cron: "*/10 * * * *"
+    - cron: "17 * * * *"
   workflow_dispatch:
 
 permissions:
-  actions: write   # lets the workflow switch itself off after success
+  actions: write   # lets the workflow start its next run and switch itself off
   contents: read
 
 concurrency:
@@ -23,11 +24,13 @@ env:
   OCI_REGION: ap-mumbai-1
   STACK: ocid1.ormstack.oc1.ap-mumbai-1.amaaaaaatfrapdyablqvbsk2t3pvw7hqwj4p73obwijqei4quqh4vqa7xrda
   OCI_CLI_SUPPRESS_FILE_PERMISSIONS_WARNING: "True"
+  TRY_EVERY_SECONDS: "600"
+  RUN_FOR_SECONDS: "19800"   # 5.5 hours, under GitHub's 6-hour job limit
 
 jobs:
   apply:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 355
     steps:
       - name: Install OCI CLI
         run: python3 -m pip install --quiet oci-cli
@@ -57,44 +60,58 @@ jobs:
           CFG
           chmod 600 ~/.oci/config
 
-      - name: Stop if an Apply already succeeded
-        id: check
+      - name: Try Apply every 10 minutes
+        id: tries
         if: steps.cfg.outputs.ready == 'true'
         run: |
-          DONE=$(oci resource-manager job list --stack-id "$STACK" --all \
-            --query "length(data[?operation=='APPLY' && \"lifecycle-state\"=='SUCCEEDED'])" --raw-output)
-          case "$DONE" in (''|*[!0-9]*) echo "::error::Could not read the stack's jobs"; exit 1;; esac
-          echo "Successful applies so far: $DONE"
-          echo "done=$DONE" >> "$GITHUB_OUTPUT"
-
-      - name: Run one Apply
-        id: apply
-        if: steps.cfg.outputs.ready == 'true' && steps.check.outputs.done == '0'
-        run: |
           set +e
-          OUT=$(oci resource-manager job create-apply-job --stack-id "$STACK" \
-            --execution-plan-strategy AUTO_APPROVED \
-            --wait-for-state SUCCEEDED --wait-for-state FAILED --wait-for-state CANCELED \
-            --max-wait-seconds 1500)
-          STATE=$(echo "$OUT" | python3 -c 'import sys,json;print(json.load(sys.stdin)["data"]["lifecycle-state"])')
-          JOB=$(echo "$OUT" | python3 -c 'import sys,json;print(json.load(sys.stdin)["data"]["id"])')
-          echo "Job $JOB finished as $STATE"
-          echo "state=$STATE" >> "$GITHUB_OUTPUT"
-          if [ "$STATE" != "SUCCEEDED" ]; then
-            LOGS=$(oci resource-manager job get-job-logs-content --job-id "$JOB" --raw-output)
-            if echo "$LOGS" | grep -qiE 'out of (host )?capacity'; then
-              echo "Out of capacity, will try again next run."
-              exit 0
+          END=$(( $(date +%s) + RUN_FOR_SECONDS ))
+          TRY=0
+          while :; do
+            START=$(date +%s)
+            DONE=$(oci resource-manager job list --stack-id "$STACK" --all \
+              --query "length(data[?operation=='APPLY' && \"lifecycle-state\"=='SUCCEEDED'])" --raw-output)
+            case "$DONE" in (''|*[!0-9]*) echo "::error::Could not read the stack's jobs"; exit 1;; esac
+            if [ "$DONE" != "0" ]; then
+              echo "An Apply has already succeeded."
+              echo "result=succeeded" >> "$GITHUB_OUTPUT"; exit 0
             fi
-            echo "$LOGS" | tail -n 30
-            echo "::error::Apply failed for a reason other than capacity"
-            exit 1
-          fi
+            TRY=$((TRY+1))
+            OUT=$(oci resource-manager job create-apply-job --stack-id "$STACK" \
+              --execution-plan-strategy AUTO_APPROVED \
+              --wait-for-state SUCCEEDED --wait-for-state FAILED --wait-for-state CANCELED \
+              --max-wait-seconds 1500)
+            STATE=$(echo "$OUT" | python3 -c 'import sys,json;print(json.load(sys.stdin)["data"]["lifecycle-state"])')
+            JOB=$(echo "$OUT" | python3 -c 'import sys,json;print(json.load(sys.stdin)["data"]["id"])')
+            echo "$(date -u +%H:%M) UTC try $TRY: job $JOB finished as $STATE"
+            if [ "$STATE" = "SUCCEEDED" ]; then
+              echo "result=succeeded" >> "$GITHUB_OUTPUT"; exit 0
+            fi
+            LOGS=$(oci resource-manager job get-job-logs-content --job-id "$JOB" --raw-output)
+            if ! echo "$LOGS" | grep -qiE 'out of (host )?capacity'; then
+              echo "$LOGS" | tail -n 30
+              echo "::error::Apply failed for a reason other than capacity"
+              exit 1
+            fi
+            echo "Out of capacity."
+            NEXT=$(( START + TRY_EVERY_SECONDS ))
+            if [ "$NEXT" -ge "$END" ]; then
+              echo "result=continue" >> "$GITHUB_OUTPUT"; exit 0
+            fi
+            NOW=$(date +%s)
+            [ "$NEXT" -gt "$NOW" ] && sleep $(( NEXT - NOW ))
+          done
+
+      - name: Start the next run
+        if: steps.tries.outputs.result == 'continue'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run ptc1-apply.yml --ref "${{ github.ref_name }}" --repo "$GITHUB_REPOSITORY"
 
       - name: Switch this workflow off after success
-        if: steps.cfg.outputs.ready == 'true' && (steps.check.outputs.done != '0' || steps.apply.outputs.state == 'SUCCEEDED')
+        if: steps.tries.outputs.result == 'succeeded'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          echo "ptc1 has been created. Switching off the schedule."
+          echo "ptc1 has been created. Switching off the workflow."
           gh workflow disable ptc1-apply.yml --repo "$GITHUB_REPOSITORY"
